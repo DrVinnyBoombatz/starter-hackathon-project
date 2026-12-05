@@ -1,7 +1,9 @@
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -56,7 +58,7 @@ private:
     std::string name_;
     double ratedDynamicKw_;
     double staticLeakageKw_;
-    std::vector<double> pStates_; // Frequency ratios from 1.0 down to minimum
+    std::vector<double> pStates_;
     size_t stateIdx_;
 
 public:
@@ -124,7 +126,6 @@ public:
         return std::min(maxDischargeKw_, deliverableFromSocKw);
     }
 
-    // Positive return = kW delivered to microgrid; negative return = kW absorbed from surplus
     double stepPowerKw(double netSurplusKw, double dtHours) {
         if (netSurplusKw >= 0.0) {
             double headroomKwh = std::max(0.0, capacityKwh_ - socKwh_);
@@ -152,7 +153,6 @@ private:
 public:
     explicit SolarArray(double peakKw) : peakKw_(peakKw) {}
 
-    // Bell-shaped daylight curve from 06:00 to 18:00 (hour in [0, 23])
     double outputKw(int hour, double cloudFactor = 1.0, bool faultActive = false) const {
         if (faultActive || hour < 6 || hour > 18) return 0.0;
         constexpr double PI = 3.14159265358979323846;
@@ -165,7 +165,7 @@ public:
 struct HourSnapshot {
     int hour;
     double solarKw;
-    double batteryKw; // + discharging, - charging
+    double batteryKw;
     double batterySocPct;
     double cpuFreqPct;
     double requestedLoadKw;
@@ -216,7 +216,6 @@ public:
         double solarKw = solar_.outputKw(hour, cloudFactor, faultActive);
         double requestedKw = totalRequestedLoadKw();
 
-        // Start hour at full compute frequency and restore circuits whose hold timer expired
         cluster_.resetFullSpeed();
         for (auto& node : nodes_) {
             node.tickHold();
@@ -227,11 +226,9 @@ public:
 
         double maxAvailableKw = solarKw + battery_.maxAvailableDischargeKw(dtHours);
 
-        // Step 1: Gracefully throttle DVFS compute cluster first (P ~ f^3)
         while (totalServedLoadKw() > maxAvailableKw + 1e-6 && cluster_.throttleDown()) {
         }
 
-        // Step 2: If still over capacity, shed lowest-priority circuits (P3 -> P2)
         for (int p = 3; p >= 2 && totalServedLoadKw() > maxAvailableKw + 1e-6; --p) {
             for (auto& node : nodes_) {
                 if (node.priority() == p && node.isOnline()) {
@@ -241,7 +238,6 @@ public:
             }
         }
 
-        // Single exact battery dispatch step using final served load
         double actualServedKw = totalServedLoadKw();
         double actualNet = solarKw - actualServedKw;
         double batteryKw = battery_.stepPowerKw(actualNet, dtHours);
@@ -290,14 +286,8 @@ public:
     }
 
     void printSummary(const std::vector<HourSnapshot>& log, double dtHours = 1.0) const {
-        double solarKwh = 0.0;
-        double servedKwh = 0.0;
-        double shedKwh = 0.0;
-        double p1Kwh = 0.0;
-        double p2Kwh = 0.0;
-        double p3Kwh = 0.0;
-        double computeKwh = 0.0;
-        double avgCpuPct = 0.0;
+        double solarKwh = 0.0, servedKwh = 0.0, shedKwh = 0.0;
+        double p1Kwh = 0.0, p2Kwh = 0.0, p3Kwh = 0.0, computeKwh = 0.0, avgCpuPct = 0.0;
 
         for (const auto& s : log) {
             solarKwh += s.solarKw * dtHours;
@@ -328,11 +318,167 @@ public:
                   << battery_.socPercent() << "%)\n"
                   << "=============================================\n";
     }
+
+    void exportHtmlDashboard(const std::vector<HourSnapshot>& log,
+                             const std::string& scenarioName,
+                             const std::string& filename = "prototype/dashboard.html",
+                             double dtHours = 1.0) const {
+        std::ofstream out(filename);
+        if (!out) {
+            std::cerr << "[WARN] Could not write " << filename << "\n";
+            return;
+        }
+
+        double solarKwh = 0.0, servedKwh = 0.0, shedKwh = 0.0, p1Kwh = 0.0, avgCpuPct = 0.0;
+        double maxKw = 18.0;
+        for (const auto& s : log) {
+            solarKwh += s.solarKw * dtHours;
+            servedKwh += s.servedLoadKw * dtHours;
+            shedKwh += s.shedLoadKw * dtHours;
+            p1Kwh += s.p1ServedKw * dtHours;
+            avgCpuPct += s.cpuFreqPct;
+            maxKw = std::max({maxKw, s.solarKw, s.requestedLoadKw, s.servedLoadKw});
+        }
+        if (!log.empty()) avgCpuPct /= static_cast<double>(log.size());
+        maxKw = std::ceil(maxKw / 2.0) * 2.0;
+
+        constexpr double W = 820.0;
+        constexpr double H = 260.0;
+        constexpr double padL = 52.0, padR = 20.0, padT = 20.0, padB = 34.0;
+        const double plotW = W - padL - padR;
+        const double plotH = H - padT - padB;
+
+        auto xPos = [&](int hr) { return padL + (hr / 23.0) * plotW; };
+        auto yKw = [&](double kw) { return padT + plotH - (kw / maxKw) * plotH; };
+        auto yPct = [&](double pct) { return padT + plotH - (pct / 100.0) * plotH; };
+
+        std::ostringstream solarPts, servedPts, reqPts, socPts, cpuPts, faultRects;
+        solarPts << std::fixed << std::setprecision(1);
+        servedPts << std::fixed << std::setprecision(1);
+        reqPts << std::fixed << std::setprecision(1);
+        socPts << std::fixed << std::setprecision(1);
+        cpuPts << std::fixed << std::setprecision(1);
+        faultRects << std::fixed << std::setprecision(1);
+
+        double stepW = plotW / 23.0;
+        for (const auto& s : log) {
+            double x = xPos(s.hour);
+            solarPts << x << "," << yKw(s.solarKw) << " ";
+            servedPts << x << "," << yKw(s.servedLoadKw) << " ";
+            reqPts << x << "," << yKw(s.requestedLoadKw) << " ";
+            socPts << x << "," << yPct(s.batterySocPct) << " ";
+            cpuPts << x << "," << yPct(s.cpuFreqPct) << " ";
+            if (s.faultActive) {
+                double rx = std::max(padL, x - stepW * 0.5);
+                faultRects << "<rect x=\"" << rx << "\" y=\"" << padT
+                           << "\" width=\"" << stepW << "\" height=\"" << plotH
+                           << "\" fill=\"rgba(239,68,68,0.22)\" />\n";
+            }
+        }
+
+        out << "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"UTF-8\">\n"
+            << "<title>Microgrid & DVFS Telemetry Dashboard</title>\n"
+            << "<style>\n"
+            << "body{margin:0;padding:24px;background:#0b1120;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;}\n"
+            << ".wrap{max-width:900px;margin:0 auto;}\n"
+            << "h1{margin:0 0 4px;font-size:24px;color:#f8fafc;}\n"
+            << ".sub{color:#94a3b8;margin-bottom:20px;font-size:14px;}\n"
+            << ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:20px;}\n"
+            << ".card{background:#111827;border:1px solid #1f2937;border-radius:10px;padding:14px;}\n"
+            << ".label{font-size:12px;color:#94a3b8;text-transform:uppercase;letter-spacing:.04em;}\n"
+            << ".val{font-size:22px;font-weight:700;margin-top:4px;color:#38bdf8;}\n"
+            << ".panel{background:#111827;border:1px solid #1f2937;border-radius:12px;padding:16px;margin-bottom:18px;}\n"
+            << ".panel h2{margin:0 0 10px;font-size:16px;color:#f1f5f9;display:flex;justify-content:space-between;align-items:center;}\n"
+            << ".legend{font-size:12px;font-weight:500;display:flex;gap:14px;flex-wrap:wrap;}\n"
+            << ".dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:5px;}\n"
+            << "svg{width:100%;height:auto;display:block;}\n"
+            << "</style>\n</head>\n<body>\n<div class=\"wrap\">\n"
+            << "<h1>Microgrid Load Balancer &amp; DVFS Telemetry</h1>\n"
+            << "<div class=\"sub\">Scenario: <strong>" << scenarioName
+            << "</strong> &bull; C++20 Simulation &bull; CMOS DVFS (P &prop; f&sup3;) &bull; BESS &eta;=92%</div>\n"
+            << "<div class=\"grid\">\n"
+            << "<div class=\"card\"><div class=\"label\">Solar Generated</div><div class=\"val\" style=\"color:#facc15\">"
+            << std::fixed << std::setprecision(1) << solarKwh << " kWh</div></div>\n"
+            << "<div class=\"card\"><div class=\"label\">Load Served</div><div class=\"val\" style=\"color:#38bdf8\">"
+            << servedKwh << " kWh</div></div>\n"
+            << "<div class=\"card\"><div class=\"label\">P1 Critical</div><div class=\"val\" style=\"color:#4ade80\">"
+            << p1Kwh << " kWh</div></div>\n"
+            << "<div class=\"card\"><div class=\"label\">Avg CPU Clock</div><div class=\"val\" style=\"color:#c084fc\">"
+            << avgCpuPct << "%</div></div>\n"
+            << "<div class=\"card\"><div class=\"label\">Battery Heat Loss</div><div class=\"val\" style=\"color:#fb923c\">"
+            << battery_.totalLossKwh() << " kWh</div></div>\n"
+            << "<div class=\"card\"><div class=\"label\">Final Battery SoC</div><div class=\"val\" style=\"color:#34d399\">"
+            << battery_.socPercent() << "%</div></div>\n"
+            << "</div>\n";
+
+        // Chart 1: Power Balance (kW)
+        out << "<div class=\"panel\"><h2><span>24-Hour Power Balance (kW)</span>"
+            << "<span class=\"legend\">"
+            << "<span><i class=\"dot\" style=\"background:#facc15\"></i>Solar</span>"
+            << "<span><i class=\"dot\" style=\"background:#38bdf8\"></i>Served Load</span>"
+            << "<span><i class=\"dot\" style=\"background:#64748b\"></i>Requested</span>"
+            << "<span><i class=\"dot\" style=\"background:#ef4444\"></i>Fault Zone</span>"
+            << "</span></h2>\n"
+            << "<svg viewBox=\"0 0 " << W << " " << H << "\">\n"
+            << faultRects.str();
+
+        for (int i = 0; i <= 4; ++i) {
+            double val = (maxKw / 4.0) * i;
+            double y = yKw(val);
+            out << "<line x1=\"" << padL << "\" y1=\"" << y << "\" x2=\"" << (W - padR)
+                << "\" y2=\"" << y << "\" stroke=\"#1e293b\" stroke-width=\"1\"/>\n"
+                << "<text x=\"" << (padL - 8) << "\" y=\"" << (y + 4)
+                << "\" fill=\"#94a3b8\" font-size=\"11\" text-anchor=\"end\">"
+                << static_cast<int>(std::round(val)) << "kW</text>\n";
+        }
+        for (int hr = 0; hr <= 23; hr += 3) {
+            double x = xPos(hr);
+            out << "<text x=\"" << x << "\" y=\"" << (H - 10)
+                << "\" fill=\"#94a3b8\" font-size=\"11\" text-anchor=\"middle\">"
+                << std::setw(2) << std::setfill('0') << hr << ":00</text>\n";
+        }
+        out << "<polyline fill=\"none\" stroke=\"#64748b\" stroke-width=\"2\" stroke-dasharray=\"5,5\" points=\"" << reqPts.str() << "\"/>\n"
+            << "<polyline fill=\"none\" stroke=\"#facc15\" stroke-width=\"3\" points=\"" << solarPts.str() << "\"/>\n"
+            << "<polyline fill=\"none\" stroke=\"#38bdf8\" stroke-width=\"3\" points=\"" << servedPts.str() << "\"/>\n"
+            << "</svg></div>\n";
+
+        // Chart 2: Battery SoC & DVFS CPU Clock (%)
+        out << "<div class=\"panel\"><h2><span>Battery State-of-Charge &amp; DVFS CPU Clock (%)</span>"
+            << "<span class=\"legend\">"
+            << "<span><i class=\"dot\" style=\"background:#34d399\"></i>Battery SoC %</span>"
+            << "<span><i class=\"dot\" style=\"background:#c084fc\"></i>CPU Clock %</span>"
+            << "</span></h2>\n"
+            << "<svg viewBox=\"0 0 " << W << " " << H << "\">\n"
+            << faultRects.str();
+
+        for (int p = 0; p <= 100; p += 25) {
+            double y = yPct(p);
+            out << "<line x1=\"" << padL << "\" y1=\"" << y << "\" x2=\"" << (W - padR)
+                << "\" y2=\"" << y << "\" stroke=\"#1e293b\" stroke-width=\"1\"/>\n"
+                << "<text x=\"" << (padL - 8) << "\" y=\"" << (y + 4)
+                << "\" fill=\"#94a3b8\" font-size=\"11\" text-anchor=\"end\">"
+                << p << "%</text>\n";
+        }
+        for (int hr = 0; hr <= 23; hr += 3) {
+            double x = xPos(hr);
+            out << "<text x=\"" << x << "\" y=\"" << (H - 10)
+                << "\" fill=\"#94a3b8\" font-size=\"11\" text-anchor=\"middle\">"
+                << std::setw(2) << std::setfill('0') << hr << ":00</text>\n";
+        }
+        out << "<polyline fill=\"none\" stroke=\"#34d399\" stroke-width=\"3\" points=\"" << socPts.str() << "\"/>\n"
+            << "<polyline fill=\"none\" stroke=\"#c084fc\" stroke-width=\"3\" points=\"" << cpuPts.str() << "\"/>\n"
+            << "</svg></div>\n"
+            << "</div>\n</body>\n</html>\n";
+
+        std::cout << "[EXPORT] Visual dashboard saved to " << filename
+                  << " (open in Firefox with: xdg-open " << filename << ")\n";
+    }
 };
 
 void runSimulation(const SolarArray& solar,
                    const std::vector<CircuitNode>& configuredNodes,
                    double cloudFactor,
+                   const std::string& scenarioName,
                    int faultStartHour = -1,
                    int faultDuration = 0) {
     BatteryStorage simBatt(20.0, 8.0, 6.0, 6.0, 0.92, 0.92);
@@ -350,6 +496,7 @@ void runSimulation(const SolarArray& solar,
     }
     simGrid.printChart(log);
     simGrid.printSummary(log, 1.0);
+    simGrid.exportHtmlDashboard(log, scenarioName);
 }
 
 int main() {
@@ -371,9 +518,9 @@ int main() {
         if (!(std::cin >> choice)) break;
 
         if (choice == 1) {
-            runSimulation(solar, configuredNodes, 1.0);
+            runSimulation(solar, configuredNodes, 1.0, "Sunny Day (Clear Sky)");
         } else if (choice == 2) {
-            runSimulation(solar, configuredNodes, 0.45);
+            runSimulation(solar, configuredNodes, 0.45, "Cloudy / Stormy Day (0.45x Solar)");
         } else if (choice == 3) {
             int startHr = 12;
             int dur = 3;
@@ -381,7 +528,8 @@ int main() {
             std::cin >> startHr;
             std::cout << "Fault duration in hours (e.g. 3): ";
             std::cin >> dur;
-            runSimulation(solar, configuredNodes, 1.0, startHr, dur);
+            std::string label = "Live Inverter Fault (" + std::to_string(startHr) + ":00 for " + std::to_string(dur) + "h)";
+            runSimulation(solar, configuredNodes, 1.0, label, startHr, dur);
         } else if (choice == 4) {
             std::string name;
             double kw = 0.0;
