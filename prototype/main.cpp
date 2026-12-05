@@ -31,9 +31,9 @@ public:
     int priority() const { return priority_; }
     bool isOnline() const { return online_; }
 
-    void shed() {
+    void shed(bool useHysteresis = true) {
         online_ = false;
-        holdRemaining_ = minHoldHours_;
+        holdRemaining_ = useHysteresis ? minHoldHours_ : 0;
     }
 
     void tickHold() {
@@ -60,6 +60,7 @@ private:
     double staticLeakageKw_;
     std::vector<double> pStates_;
     size_t stateIdx_;
+    bool online_;
 
 public:
     ComputeCluster(std::string name, double ratedDynamicKw, double staticLeakageKw)
@@ -67,21 +68,31 @@ public:
           ratedDynamicKw_(ratedDynamicKw),
           staticLeakageKw_(staticLeakageKw),
           pStates_{1.00, 0.85, 0.70, 0.55},
-          stateIdx_(0) {}
+          stateIdx_(0),
+          online_(true) {}
 
     const std::string& name() const { return name_; }
-    double freqRatio() const { return pStates_[stateIdx_]; }
+    bool isOnline() const { return online_; }
+    double freqRatio() const { return online_ ? pStates_[stateIdx_] : 0.0; }
     double ratedKw() const { return staticLeakageKw_ + ratedDynamicKw_; }
 
     double currentKw() const {
-        double f = freqRatio();
+        if (!online_) return 0.0;
+        double f = pStates_[stateIdx_];
         return staticLeakageKw_ + ratedDynamicKw_ * (f * f * f);
     }
 
-    void resetFullSpeed() { stateIdx_ = 0; }
+    void resetFullSpeed() {
+        online_ = true;
+        stateIdx_ = 0;
+    }
+
+    void hardTrip() {
+        online_ = false;
+    }
 
     bool throttleDown() {
-        if (stateIdx_ + 1 < pStates_.size()) {
+        if (online_ && stateIdx_ + 1 < pStates_.size()) {
             ++stateIdx_;
             return true;
         }
@@ -179,16 +190,33 @@ struct HourSnapshot {
     bool faultActive;
 };
 
+struct BenchmarkMetrics {
+    double servedKwh = 0.0;
+    int computeUptimeHours = 0;
+    int relaySwitches = 0;
+};
+
 class MicrogridController {
 private:
     SolarArray solar_;
     BatteryStorage battery_;
     ComputeCluster cluster_;
     std::vector<CircuitNode> nodes_;
+    bool smartMode_;
+    int relaySwitches_;
+    int computeUptimeHours_;
 
 public:
-    MicrogridController(SolarArray solar, BatteryStorage battery, ComputeCluster cluster)
-        : solar_(solar), battery_(battery), cluster_(std::move(cluster)) {}
+    MicrogridController(SolarArray solar,
+                        BatteryStorage battery,
+                        ComputeCluster cluster,
+                        bool smartMode = true)
+        : solar_(solar),
+          battery_(battery),
+          cluster_(std::move(cluster)),
+          smartMode_(smartMode),
+          relaySwitches_(0),
+          computeUptimeHours_(0) {}
 
     void addNode(const CircuitNode& node) { nodes_.push_back(node); }
 
@@ -212,30 +240,62 @@ public:
         return sum;
     }
 
+    BenchmarkMetrics getMetrics(const std::vector<HourSnapshot>& log, double dtHours = 1.0) const {
+        BenchmarkMetrics m;
+        for (const auto& s : log) m.servedKwh += s.servedLoadKw * dtHours;
+        m.computeUptimeHours = computeUptimeHours_;
+        m.relaySwitches = relaySwitches_;
+        return m;
+    }
+
     HourSnapshot stepHour(int hour, double cloudFactor = 1.0, bool faultActive = false, double dtHours = 1.0) {
         double solarKw = solar_.outputKw(hour, cloudFactor, faultActive);
         double requestedKw = totalRequestedLoadKw();
 
+        std::vector<bool> prevStates;
+        prevStates.reserve(nodes_.size());
+        for (const auto& node : nodes_) prevStates.push_back(node.isOnline());
+
         cluster_.resetFullSpeed();
         for (auto& node : nodes_) {
-            node.tickHold();
-            if (node.canRestore()) {
-                node.restore();
+            if (smartMode_) {
+                node.tickHold();
+                if (node.canRestore()) node.restore();
+            } else {
+                node.restore(); // Naive grid immediately re-closes relays every hour (chatter)
             }
         }
 
         double maxAvailableKw = solarKw + battery_.maxAvailableDischargeKw(dtHours);
 
-        while (totalServedLoadKw() > maxAvailableKw + 1e-6 && cluster_.throttleDown()) {
+        if (smartMode_) {
+            // Smart Step 1: Gracefully throttle DVFS compute cluster first (P ~ f^3)
+            while (totalServedLoadKw() > maxAvailableKw + 1e-6 && cluster_.throttleDown()) {
+            }
         }
 
+        // Shed lowest-priority circuits (P3 -> P2)
         for (int p = 3; p >= 2 && totalServedLoadKw() > maxAvailableKw + 1e-6; --p) {
             for (auto& node : nodes_) {
                 if (node.priority() == p && node.isOnline()) {
-                    node.shed();
+                    node.shed(smartMode_);
                     if (totalServedLoadKw() <= maxAvailableKw + 1e-6) break;
                 }
             }
+        }
+
+        // In Naive mode (no DVFS), if still over capacity, the compute cluster hard-trips offline
+        if (!smartMode_ && totalServedLoadKw() > maxAvailableKw + 1e-6) {
+            cluster_.hardTrip();
+        }
+
+        for (size_t i = 0; i < nodes_.size(); ++i) {
+            if (nodes_[i].isOnline() != prevStates[i]) {
+                ++relaySwitches_;
+            }
+        }
+        if (cluster_.isOnline()) {
+            ++computeUptimeHours_;
         }
 
         double actualServedKw = totalServedLoadKw();
@@ -285,7 +345,9 @@ public:
         std::cout << "===========================================================================\n";
     }
 
-    void printSummary(const std::vector<HourSnapshot>& log, double dtHours = 1.0) const {
+    void printSummary(const std::vector<HourSnapshot>& log,
+                      const BenchmarkMetrics& naiveMetrics,
+                      double dtHours = 1.0) const {
         double solarKwh = 0.0, servedKwh = 0.0, shedKwh = 0.0;
         double p1Kwh = 0.0, p2Kwh = 0.0, p3Kwh = 0.0, computeKwh = 0.0, avgCpuPct = 0.0;
 
@@ -316,10 +378,18 @@ public:
                   << " - Final Battery SoC:      " << battery_.socKwh() << " / "
                   << battery_.capacityKwh() << " kWh (" << std::setprecision(1)
                   << battery_.socPercent() << "%)\n"
-                  << "=============================================\n";
+                  << "--- A/B BENCHMARK: SMART CONTROLLER vs. NAIVE GRID ---\n"
+                  << " - Compute Rack Uptime:    " << computeUptimeHours_ << "/24 hrs  (Naive: "
+                  << naiveMetrics.computeUptimeHours << "/24 hrs)\n"
+                  << " - Relay Switch Events:    " << relaySwitches_ << " toggles (Naive: "
+                  << naiveMetrics.relaySwitches << " toggles)\n"
+                  << " - Total Energy Served:    " << std::setprecision(1) << servedKwh
+                  << " kWh  (Naive: " << naiveMetrics.servedKwh << " kWh)\n"
+                  << "======================================================\n";
     }
 
     void exportHtmlDashboard(const std::vector<HourSnapshot>& log,
+                             const BenchmarkMetrics& naiveMetrics,
                              const std::string& scenarioName,
                              const std::string& filename = "prototype/dashboard.html",
                              double dtHours = 1.0) const {
@@ -329,12 +399,11 @@ public:
             return;
         }
 
-        double solarKwh = 0.0, servedKwh = 0.0, shedKwh = 0.0, p1Kwh = 0.0, avgCpuPct = 0.0;
+        double solarKwh = 0.0, servedKwh = 0.0, p1Kwh = 0.0, avgCpuPct = 0.0;
         double maxKw = 18.0;
         for (const auto& s : log) {
             solarKwh += s.solarKw * dtHours;
             servedKwh += s.servedLoadKw * dtHours;
-            shedKwh += s.shedLoadKw * dtHours;
             p1Kwh += s.p1ServedKw * dtHours;
             avgCpuPct += s.cpuFreqPct;
             maxKw = std::max({maxKw, s.solarKw, s.requestedLoadKw, s.servedLoadKw});
@@ -380,13 +449,19 @@ public:
             << "<title>Microgrid & DVFS Telemetry Dashboard</title>\n"
             << "<style>\n"
             << "body{margin:0;padding:24px;background:#0b1120;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;}\n"
-            << ".wrap{max-width:900px;margin:0 auto;}\n"
+            << ".wrap{max-width:920px;margin:0 auto;}\n"
             << "h1{margin:0 0 4px;font-size:24px;color:#f8fafc;}\n"
-            << ".sub{color:#94a3b8;margin-bottom:20px;font-size:14px;}\n"
-            << ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:20px;}\n"
+            << ".sub{color:#94a3b8;margin-bottom:18px;font-size:14px;}\n"
+            << ".ab{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:18px;background:linear-gradient(135deg,#0f172a,#1e1b4b);border:1px solid #312e81;border-radius:12px;padding:16px;}\n"
+            << ".ab-title{grid-column:1/-1;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:#a5b4fc;margin-bottom:2px;}\n"
+            << ".ab-stat{background:rgba(15,23,42,0.75);border:1px solid #334155;border-radius:8px;padding:12px;}\n"
+            << ".ab-label{font-size:11px;color:#94a3b8;text-transform:uppercase;}\n"
+            << ".ab-val{font-size:20px;font-weight:700;color:#4ade80;margin-top:4px;}\n"
+            << ".ab-vs{font-size:12px;color:#f87171;margin-top:2px;}\n"
+            << ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin-bottom:18px;}\n"
             << ".card{background:#111827;border:1px solid #1f2937;border-radius:10px;padding:14px;}\n"
-            << ".label{font-size:12px;color:#94a3b8;text-transform:uppercase;letter-spacing:.04em;}\n"
-            << ".val{font-size:22px;font-weight:700;margin-top:4px;color:#38bdf8;}\n"
+            << ".label{font-size:11px;color:#94a3b8;text-transform:uppercase;letter-spacing:.04em;}\n"
+            << ".val{font-size:20px;font-weight:700;margin-top:4px;color:#38bdf8;}\n"
             << ".panel{background:#111827;border:1px solid #1f2937;border-radius:12px;padding:16px;margin-bottom:18px;}\n"
             << ".panel h2{margin:0 0 10px;font-size:16px;color:#f1f5f9;display:flex;justify-content:space-between;align-items:center;}\n"
             << ".legend{font-size:12px;font-weight:500;display:flex;gap:14px;flex-wrap:wrap;}\n"
@@ -395,12 +470,26 @@ public:
             << "</style>\n</head>\n<body>\n<div class=\"wrap\">\n"
             << "<h1>Microgrid Load Balancer &amp; DVFS Telemetry</h1>\n"
             << "<div class=\"sub\">Scenario: <strong>" << scenarioName
-            << "</strong> &bull; C++20 Simulation &bull; CMOS DVFS (P &prop; f&sup3;) &bull; BESS &eta;=92%</div>\n"
-            << "<div class=\"grid\">\n"
+            << "</strong> &bull; C++20 Simulation &bull; CMOS DVFS (P &prop; f&sup3;) &bull; BESS &eta;=92%</div>\n";
+
+        // A/B Comparison Banner
+        out << "<div class=\"ab\">\n"
+            << "<div class=\"ab-title\">A/B Benchmark: Smart Controller (DVFS + Hysteresis) vs. Naive Grid</div>\n"
+            << "<div class=\"ab-stat\"><div class=\"ab-label\">Compute Rack Uptime</div>"
+            << "<div class=\"ab-val\">" << computeUptimeHours_ << " / 24 hrs</div>"
+            << "<div class=\"ab-vs\">Naive Grid: " << naiveMetrics.computeUptimeHours << " / 24 hrs</div></div>\n"
+            << "<div class=\"ab-stat\"><div class=\"ab-label\">Relay Switch Events (Chatter)</div>"
+            << "<div class=\"ab-val\">" << relaySwitches_ << " toggles</div>"
+            << "<div class=\"ab-vs\">Naive Grid: " << naiveMetrics.relaySwitches << " toggles</div></div>\n"
+            << "<div class=\"ab-stat\"><div class=\"ab-label\">Total Energy Served</div>"
+            << "<div class=\"ab-val\">" << std::fixed << std::setprecision(1) << servedKwh << " kWh</div>"
+            << "<div class=\"ab-vs\">Naive Grid: " << naiveMetrics.servedKwh << " kWh</div></div>\n"
+            << "</div>\n";
+
+        // KPI Cards
+        out << "<div class=\"grid\">\n"
             << "<div class=\"card\"><div class=\"label\">Solar Generated</div><div class=\"val\" style=\"color:#facc15\">"
             << std::fixed << std::setprecision(1) << solarKwh << " kWh</div></div>\n"
-            << "<div class=\"card\"><div class=\"label\">Load Served</div><div class=\"val\" style=\"color:#38bdf8\">"
-            << servedKwh << " kWh</div></div>\n"
             << "<div class=\"card\"><div class=\"label\">P1 Critical</div><div class=\"val\" style=\"color:#4ade80\">"
             << p1Kwh << " kWh</div></div>\n"
             << "<div class=\"card\"><div class=\"label\">Avg CPU Clock</div><div class=\"val\" style=\"color:#c084fc\">"
@@ -471,7 +560,7 @@ public:
             << "</div>\n</body>\n</html>\n";
 
         std::cout << "[EXPORT] Visual dashboard saved to " << filename
-                  << " (open in Firefox with: xdg-open " << filename << ")\n";
+                  << " (refresh Firefox to view)\n";
     }
 };
 
@@ -481,12 +570,25 @@ void runSimulation(const SolarArray& solar,
                    const std::string& scenarioName,
                    int faultStartHour = -1,
                    int faultDuration = 0) {
+    // 1. Run Naive Baseline (no DVFS, no hysteresis)
+    BatteryStorage naiveBatt(20.0, 8.0, 6.0, 6.0, 0.92, 0.92);
+    ComputeCluster naiveCluster("AI/Compute Rack", 4.0, 0.5);
+    MicrogridController naiveGrid(solar, naiveBatt, naiveCluster, false);
+    for (const auto& n : configuredNodes) naiveGrid.addNode(n);
+
+    std::vector<HourSnapshot> naiveLog;
+    naiveLog.reserve(24);
+    for (int h = 0; h < 24; ++h) {
+        bool isFault = (faultStartHour >= 0 && h >= faultStartHour && h < faultStartHour + faultDuration);
+        naiveLog.push_back(naiveGrid.stepHour(h, cloudFactor, isFault, 1.0));
+    }
+    BenchmarkMetrics naiveMetrics = naiveGrid.getMetrics(naiveLog, 1.0);
+
+    // 2. Run Smart Controller (DVFS + hysteresis)
     BatteryStorage simBatt(20.0, 8.0, 6.0, 6.0, 0.92, 0.92);
     ComputeCluster simCluster("AI/Compute Rack", 4.0, 0.5);
-    MicrogridController simGrid(solar, simBatt, simCluster);
-    for (const auto& n : configuredNodes) {
-        simGrid.addNode(n);
-    }
+    MicrogridController simGrid(solar, simBatt, simCluster, true);
+    for (const auto& n : configuredNodes) simGrid.addNode(n);
 
     std::vector<HourSnapshot> log;
     log.reserve(24);
@@ -494,9 +596,10 @@ void runSimulation(const SolarArray& solar,
         bool isFault = (faultStartHour >= 0 && h >= faultStartHour && h < faultStartHour + faultDuration);
         log.push_back(simGrid.stepHour(h, cloudFactor, isFault, 1.0));
     }
+
     simGrid.printChart(log);
-    simGrid.printSummary(log, 1.0);
-    simGrid.exportHtmlDashboard(log, scenarioName);
+    simGrid.printSummary(log, naiveMetrics, 1.0);
+    simGrid.exportHtmlDashboard(log, naiveMetrics, scenarioName);
 }
 
 int main() {

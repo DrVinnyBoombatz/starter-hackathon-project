@@ -5,13 +5,19 @@
 <title>Microgrid & DVFS Telemetry Dashboard</title>
 <style>
 body{margin:0;padding:24px;background:#0b1120;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;}
-.wrap{max-width:900px;margin:0 auto;}
+.wrap{max-width:920px;margin:0 auto;}
 h1{margin:0 0 4px;font-size:24px;color:#f8fafc;}
-.sub{color:#94a3b8;margin-bottom:20px;font-size:14px;}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px;margin-bottom:20px;}
+.sub{color:#94a3b8;margin-bottom:18px;font-size:14px;}
+.ab{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:18px;background:linear-gradient(135deg,#0f172a,#1e1b4b);border:1px solid #312e81;border-radius:12px;padding:16px;}
+.ab-title{grid-column:1/-1;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:#a5b4fc;margin-bottom:2px;}
+.ab-stat{background:rgba(15,23,42,0.75);border:1px solid #334155;border-radius:8px;padding:12px;}
+.ab-label{font-size:11px;color:#94a3b8;text-transform:uppercase;}
+.ab-val{font-size:20px;font-weight:700;color:#4ade80;margin-top:4px;}
+.ab-vs{font-size:12px;color:#f87171;margin-top:2px;}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin-bottom:18px;}
 .card{background:#111827;border:1px solid #1f2937;border-radius:10px;padding:14px;}
-.label{font-size:12px;color:#94a3b8;text-transform:uppercase;letter-spacing:.04em;}
-.val{font-size:22px;font-weight:700;margin-top:4px;color:#38bdf8;}
+.label{font-size:11px;color:#94a3b8;text-transform:uppercase;letter-spacing:.04em;}
+.val{font-size:20px;font-weight:700;margin-top:4px;color:#38bdf8;}
 .panel{background:#111827;border:1px solid #1f2937;border-radius:12px;padding:16px;margin-bottom:18px;}
 .panel h2{margin:0 0 10px;font-size:16px;color:#f1f5f9;display:flex;justify-content:space-between;align-items:center;}
 .legend{font-size:12px;font-weight:500;display:flex;gap:14px;flex-wrap:wrap;}
@@ -23,9 +29,14 @@ svg{width:100%;height:auto;display:block;}
 <div class="wrap">
 <h1>Microgrid Load Balancer &amp; DVFS Telemetry</h1>
 <div class="sub">Scenario: <strong>Live Inverter Fault (12:00 for 3h)</strong> &bull; C++20 Simulation &bull; CMOS DVFS (P &prop; f&sup3;) &bull; BESS &eta;=92%</div>
+<div class="ab">
+<div class="ab-title">A/B Benchmark: Smart Controller (DVFS + Hysteresis) vs. Naive Grid</div>
+<div class="ab-stat"><div class="ab-label">Compute Rack Uptime</div><div class="ab-val">24 / 24 hrs</div><div class="ab-vs">Naive Grid: 4 / 24 hrs</div></div>
+<div class="ab-stat"><div class="ab-label">Relay Switch Events (Chatter)</div><div class="ab-val">6 toggles</div><div class="ab-vs">Naive Grid: 4 toggles</div></div>
+<div class="ab-stat"><div class="ab-label">Total Energy Served</div><div class="ab-val">158.3 kWh</div><div class="ab-vs">Naive Grid: 133.0 kWh</div></div>
+</div>
 <div class="grid">
 <div class="card"><div class="label">Solar Generated</div><div class="val" style="color:#facc15">66.7 kWh</div></div>
-<div class="card"><div class="label">Load Served</div><div class="val" style="color:#38bdf8">158.3 kWh</div></div>
 <div class="card"><div class="label">P1 Critical</div><div class="val" style="color:#4ade80">108.0 kWh</div></div>
 <div class="card"><div class="label">Avg CPU Clock</div><div class="val" style="color:#c084fc">59.4%</div></div>
 <div class="card"><div class="label">Battery Heat Loss</div><div class="val" style="color:#fb923c">1.4 kWh</div></div>
