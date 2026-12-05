@@ -50,39 +50,96 @@ public:
     }
 };
 
+// Models an AI/Compute cluster using CMOS DVFS: P = P_static + P_dyn * f^3 (since V ~ f)
+class ComputeCluster {
+private:
+    std::string name_;
+    double ratedDynamicKw_;
+    double staticLeakageKw_;
+    std::vector<double> pStates_; // Frequency ratios from 1.0 down to minimum
+    size_t stateIdx_;
+
+public:
+    ComputeCluster(std::string name, double ratedDynamicKw, double staticLeakageKw)
+        : name_(std::move(name)),
+          ratedDynamicKw_(ratedDynamicKw),
+          staticLeakageKw_(staticLeakageKw),
+          pStates_{1.00, 0.85, 0.70, 0.55},
+          stateIdx_(0) {}
+
+    const std::string& name() const { return name_; }
+    double freqRatio() const { return pStates_[stateIdx_]; }
+    double ratedKw() const { return staticLeakageKw_ + ratedDynamicKw_; }
+
+    double currentKw() const {
+        double f = freqRatio();
+        return staticLeakageKw_ + ratedDynamicKw_ * (f * f * f);
+    }
+
+    void resetFullSpeed() { stateIdx_ = 0; }
+
+    bool throttleDown() {
+        if (stateIdx_ + 1 < pStates_.size()) {
+            ++stateIdx_;
+            return true;
+        }
+        return false;
+    }
+};
+
 class BatteryStorage {
 private:
     double capacityKwh_;
     double socKwh_;
     double maxChargeKw_;
     double maxDischargeKw_;
+    double chargeEff_;
+    double dischargeEff_;
+    double totalLossKwh_;
 
 public:
-    BatteryStorage(double capacityKwh, double initialSocKwh, double maxChargeKw, double maxDischargeKw)
+    BatteryStorage(double capacityKwh,
+                   double initialSocKwh,
+                   double maxChargeKw,
+                   double maxDischargeKw,
+                   double chargeEff = 0.92,
+                   double dischargeEff = 0.92)
         : capacityKwh_(capacityKwh),
           socKwh_(std::clamp(initialSocKwh, 0.0, capacityKwh)),
           maxChargeKw_(maxChargeKw),
-          maxDischargeKw_(maxDischargeKw) {}
+          maxDischargeKw_(maxDischargeKw),
+          chargeEff_(chargeEff),
+          dischargeEff_(dischargeEff),
+          totalLossKwh_(0.0) {}
 
     double socKwh() const { return socKwh_; }
     double capacityKwh() const { return capacityKwh_; }
+    double totalLossKwh() const { return totalLossKwh_; }
     double socPercent() const {
         return capacityKwh_ > 0.0 ? (socKwh_ / capacityKwh_) * 100.0 : 0.0;
     }
 
-    // Positive return = kW discharged into microgrid; negative return = kW absorbed from surplus
+    double maxAvailableDischargeKw(double dtHours) const {
+        double deliverableFromSocKw = (socKwh_ * dischargeEff_) / dtHours;
+        return std::min(maxDischargeKw_, deliverableFromSocKw);
+    }
+
+    // Positive return = kW delivered to microgrid; negative return = kW absorbed from surplus
     double stepPowerKw(double netSurplusKw, double dtHours) {
         if (netSurplusKw >= 0.0) {
-            double availableHeadroomKwh = std::max(0.0, capacityKwh_ - socKwh_);
-            double maxChargeFromEnergy = availableHeadroomKwh / dtHours;
-            double chargeKw = std::min({netSurplusKw, maxChargeKw_, maxChargeFromEnergy});
-            socKwh_ = std::min(capacityKwh_, socKwh_ + chargeKw * dtHours);
+            double headroomKwh = std::max(0.0, capacityKwh_ - socKwh_);
+            double maxGridChargeKw = headroomKwh / (dtHours * chargeEff_);
+            double chargeKw = std::min({netSurplusKw, maxChargeKw_, maxGridChargeKw});
+            double storedKwh = chargeKw * dtHours * chargeEff_;
+            socKwh_ = std::min(capacityKwh_, socKwh_ + storedKwh);
+            totalLossKwh_ += (chargeKw * dtHours) - storedKwh;
             return -chargeKw;
         } else {
             double deficitKw = -netSurplusKw;
-            double availableEnergyKw = socKwh_ / dtHours;
-            double dischargeKw = std::min({deficitKw, maxDischargeKw_, availableEnergyKw});
-            socKwh_ = std::max(0.0, socKwh_ - dischargeKw * dtHours);
+            double dischargeKw = std::min(deficitKw, maxAvailableDischargeKw(dtHours));
+            double drawnFromSocKwh = (dischargeKw * dtHours) / dischargeEff_;
+            socKwh_ = std::max(0.0, socKwh_ - drawnFromSocKwh);
+            totalLossKwh_ += drawnFromSocKwh - (dischargeKw * dtHours);
             return dischargeKw;
         }
     }
@@ -110,12 +167,14 @@ struct HourSnapshot {
     double solarKw;
     double batteryKw; // + discharging, - charging
     double batterySocPct;
+    double cpuFreqPct;
     double requestedLoadKw;
     double servedLoadKw;
     double shedLoadKw;
     double p1ServedKw;
     double p2ServedKw;
     double p3ServedKw;
+    double computeServedKw;
     int shedCount;
     bool faultActive;
 };
@@ -124,22 +183,23 @@ class MicrogridController {
 private:
     SolarArray solar_;
     BatteryStorage battery_;
+    ComputeCluster cluster_;
     std::vector<CircuitNode> nodes_;
 
 public:
-    MicrogridController(SolarArray solar, BatteryStorage battery)
-        : solar_(solar), battery_(battery) {}
+    MicrogridController(SolarArray solar, BatteryStorage battery, ComputeCluster cluster)
+        : solar_(solar), battery_(battery), cluster_(std::move(cluster)) {}
 
     void addNode(const CircuitNode& node) { nodes_.push_back(node); }
 
     double totalRequestedLoadKw() const {
-        double sum = 0.0;
+        double sum = cluster_.ratedKw();
         for (const auto& node : nodes_) sum += node.ratedKw();
         return sum;
     }
 
     double totalServedLoadKw() const {
-        double sum = 0.0;
+        double sum = cluster_.currentKw();
         for (const auto& node : nodes_) sum += node.drawKw();
         return sum;
     }
@@ -156,7 +216,8 @@ public:
         double solarKw = solar_.outputKw(hour, cloudFactor, faultActive);
         double requestedKw = totalRequestedLoadKw();
 
-        // Advance anti-chatter hold timers and restore eligible circuits
+        // Start hour at full compute frequency and restore circuits whose hold timer expired
+        cluster_.resetFullSpeed();
         for (auto& node : nodes_) {
             node.tickHold();
             if (node.canRestore()) {
@@ -164,25 +225,26 @@ public:
             }
         }
 
-        // Discharge battery up to max discharge rate to support loads
-        double netBeforeBattery = solarKw - totalServedLoadKw();
-        double batteryKw = battery_.stepPowerKw(netBeforeBattery, dtHours);
-        double availableKw = solarKw + std::max(0.0, batteryKw);
+        double maxAvailableKw = solarKw + battery_.maxAvailableDischargeKw(dtHours);
 
-        // Shed lowest-priority circuits (P3 -> P2) while over available supply
-        for (int p = 3; p >= 2 && totalServedLoadKw() > availableKw + 1e-6; --p) {
+        // Step 1: Gracefully throttle DVFS compute cluster first (P ~ f^3)
+        while (totalServedLoadKw() > maxAvailableKw + 1e-6 && cluster_.throttleDown()) {
+        }
+
+        // Step 2: If still over capacity, shed lowest-priority circuits (P3 -> P2)
+        for (int p = 3; p >= 2 && totalServedLoadKw() > maxAvailableKw + 1e-6; --p) {
             for (auto& node : nodes_) {
                 if (node.priority() == p && node.isOnline()) {
                     node.shed();
-                    if (totalServedLoadKw() <= availableKw + 1e-6) break;
+                    if (totalServedLoadKw() <= maxAvailableKw + 1e-6) break;
                 }
             }
         }
 
-        // Recalculate battery dispatch using actual served load (captures surplus if any)
+        // Single exact battery dispatch step using final served load
         double actualServedKw = totalServedLoadKw();
         double actualNet = solarKw - actualServedKw;
-        batteryKw = battery_.stepPowerKw(actualNet, dtHours);
+        double batteryKw = battery_.stepPowerKw(actualNet, dtHours);
 
         int shedCount = 0;
         for (const auto& node : nodes_) {
@@ -194,20 +256,22 @@ public:
             solarKw,
             batteryKw,
             battery_.socPercent(),
+            cluster_.freqRatio() * 100.0,
             requestedKw,
             actualServedKw,
             std::max(0.0, requestedKw - actualServedKw),
             servedByPriorityKw(1),
             servedByPriorityKw(2),
             servedByPriorityKw(3),
+            cluster_.currentKw(),
             shedCount,
             faultActive};
     }
 
     void printChart(const std::vector<HourSnapshot>& log) const {
-        std::cout << "\n=== 24-HOUR MICROGRID TELEMETRY CHART (1 char = 0.5 kW load) ===\n";
-        std::cout << "Hr | Solar | Batt kW | SoC% | Shed | Load Bar (#=Served, .=Shed)\n";
-        std::cout << "---+-------+---------+------+------+-------------------------------------\n";
+        std::cout << "\n=== 24-HOUR POWER-AWARE COMPUTE & MICROGRID TELEMETRY (1 char = 0.5 kW) ===\n";
+        std::cout << "Hr | Solar | Batt kW | SoC% | CPU% | Shed | Load Bar (#=Served, .=Shed/DVFS)\n";
+        std::cout << "---+-------+---------+------+------+------+-----------------------------------\n";
         for (const auto& s : log) {
             int servedBlocks = static_cast<int>(std::round(s.servedLoadKw / 0.5));
             int shedBlocks = static_cast<int>(std::round(s.shedLoadKw / 0.5));
@@ -218,10 +282,11 @@ public:
                       << " | " << std::setw(5) << std::fixed << std::setprecision(1) << s.solarKw
                       << " | " << std::setw(7) << std::showpos << std::setprecision(1) << s.batteryKw << std::noshowpos
                       << " | " << std::setw(3) << static_cast<int>(std::round(s.batterySocPct)) << "%"
+                      << " | " << std::setw(3) << static_cast<int>(std::round(s.cpuFreqPct)) << "%"
                       << " | " << std::setw(4) << s.shedCount
-                      << " | " << bar << (s.faultActive ? "  <!FAULT: INVERTER TRIP>" : "") << "\n";
+                      << " | " << bar << (s.faultActive ? "  <!FAULT>" : "") << "\n";
         }
-        std::cout << "=======================================================================\n";
+        std::cout << "===========================================================================\n";
     }
 
     void printSummary(const std::vector<HourSnapshot>& log, double dtHours = 1.0) const {
@@ -231,6 +296,8 @@ public:
         double p1Kwh = 0.0;
         double p2Kwh = 0.0;
         double p3Kwh = 0.0;
+        double computeKwh = 0.0;
+        double avgCpuPct = 0.0;
 
         for (const auto& s : log) {
             solarKwh += s.solarKw * dtHours;
@@ -239,20 +306,27 @@ public:
             p1Kwh += s.p1ServedKw * dtHours;
             p2Kwh += s.p2ServedKw * dtHours;
             p3Kwh += s.p3ServedKw * dtHours;
+            computeKwh += s.computeServedKw * dtHours;
+            avgCpuPct += s.cpuFreqPct;
         }
+        if (!log.empty()) avgCpuPct /= static_cast<double>(log.size());
 
-        std::cout << "\n=== 24-HOUR ENERGY SUMMARY ===\n"
+        std::cout << "\n=== 24-HOUR ENERGY & ARCHITECTURE SUMMARY ===\n"
                   << std::fixed << std::setprecision(2)
-                  << " - Solar Generated:      " << solarKwh << " kWh\n"
-                  << " - Total Load Served:    " << servedKwh << " kWh\n"
-                  << "   * P1 Critical Served: " << p1Kwh << " kWh\n"
-                  << "   * P2 Standard Served: " << p2Kwh << " kWh\n"
-                  << "   * P3 Deferrable:      " << p3Kwh << " kWh\n"
-                  << " - Energy Shed:          " << shedKwh << " kWh\n"
-                  << " - Final Battery SoC:    " << battery_.socKwh() << " / "
+                  << " - Solar Generated:        " << solarKwh << " kWh\n"
+                  << " - Total Load Served:      " << servedKwh << " kWh\n"
+                  << "   * P1 Critical Served:   " << p1Kwh << " kWh\n"
+                  << "   * DVFS Compute Cluster: " << computeKwh << " kWh (Avg Clock: "
+                  << std::setprecision(1) << avgCpuPct << "%)\n"
+                  << std::setprecision(2)
+                  << "   * P2 Standard Served:   " << p2Kwh << " kWh\n"
+                  << "   * P3 Deferrable:        " << p3Kwh << " kWh\n"
+                  << " - Energy Shed / Throttled:" << shedKwh << " kWh\n"
+                  << " - Battery Heat Loss (n):  " << battery_.totalLossKwh() << " kWh\n"
+                  << " - Final Battery SoC:      " << battery_.socKwh() << " / "
                   << battery_.capacityKwh() << " kWh (" << std::setprecision(1)
                   << battery_.socPercent() << "%)\n"
-                  << "==============================\n";
+                  << "=============================================\n";
     }
 };
 
@@ -261,8 +335,9 @@ void runSimulation(const SolarArray& solar,
                    double cloudFactor,
                    int faultStartHour = -1,
                    int faultDuration = 0) {
-    BatteryStorage simBatt(20.0, 8.0, 6.0, 6.0);
-    MicrogridController simGrid(solar, simBatt);
+    BatteryStorage simBatt(20.0, 8.0, 6.0, 6.0, 0.92, 0.92);
+    ComputeCluster simCluster("AI/Compute Rack", 4.0, 0.5);
+    MicrogridController simGrid(solar, simBatt, simCluster);
     for (const auto& n : configuredNodes) {
         simGrid.addNode(n);
     }
@@ -280,10 +355,10 @@ void runSimulation(const SolarArray& solar,
 int main() {
     SolarArray solar(14.0);
     std::vector<CircuitNode> configuredNodes = {
-        CircuitNode("Critical Comms/Lab", 3.5, 1, 1),
-        CircuitNode("Cold Storage", 2.5, 1, 1),
-        CircuitNode("HVAC Zone A", 4.0, 2, 2),
-        CircuitNode("EV Charger Bay", 4.5, 3, 2)
+        CircuitNode("Critical Comms/Lab", 2.5, 1, 1),
+        CircuitNode("Cold Storage", 2.0, 1, 1),
+        CircuitNode("HVAC Zone A", 3.5, 2, 2),
+        CircuitNode("EV Charger Bay", 4.0, 3, 2)
     };
 
     int choice = -1;
